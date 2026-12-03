@@ -45,13 +45,64 @@ jobs:
       - name: Sync upstream changes
         id: sync
         if: steps.breaking_guard.outputs.blocked != 'true'
-        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
-        with:
-          upstream_sync_repo: MarSeventh/CloudFlare-ImgBed
-          upstream_sync_branch: main
-          target_sync_branch: main
-          target_repo_token: ${{ secrets.GITHUB_TOKEN }}
-          test_mode: false
+        env:
+          # GitHub 硬限制：GITHUB_TOKEN 永远无权推送 .github/workflows/* 的变更。
+          # 上游一旦改 workflow 文件就必须用带 workflow scope 的 PAT：
+          #   gh secret set SYNC_TOKEN --repo <owner>/<repo>
+          # 未配置时回退 GITHUB_TOKEN —— 纯代码同步仍然可用。
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_REPO="MarSeventh/CloudFlare-ImgBed"
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # 显式 token 覆盖 checkout 留下的凭据，才能用上 SYNC_TOKEN 的 workflow 权限
+          git remote set-url origin "https://x-access-token:${SYNC_TOKEN}@github.com/${{ github.repository }}.git"
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null || \
+            git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream main
+
+          BEFORE=$(git rev-parse HEAD)
+          if git merge --ff-only FETCH_HEAD >/dev/null 2>&1; then
+            MODE="fast-forward"
+          else
+            echo "::notice::无法 fast-forward，改用普通 merge"
+            git merge --no-edit FETCH_HEAD
+            MODE="merge"
+          fi
+          AFTER=$(git rev-parse HEAD)
+
+          if [ "$BEFORE" = "$AFTER" ]; then
+            echo "已是最新，无需推送（HEAD=$AFTER）"
+            echo "has_new_commits=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "::group::本次同步的提交"
+          git log --oneline "$BEFORE..$AFTER" | head -30
+          echo "::endgroup::"
+
+          if ! git push origin HEAD:main; then
+            {
+              echo "## ❌ 推送被拒 / Push rejected"
+              echo
+              echo "最常见原因：上游这批提交包含 \`.github/workflows/*\` 变更，"
+              echo "而 \`GITHUB_TOKEN\` 没有 workflows 权限（GitHub 硬限制，无法绕过）。"
+              echo
+              echo "修复：创建一个带 \`repo\` + \`workflow\` scope 的 PAT，然后执行"
+              echo '```'
+              echo "gh secret set SYNC_TOKEN --repo ${{ github.repository }}"
+              echo '```'
+              echo "本工作流已内置优先读取 SYNC_TOKEN，无需再改代码。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          echo "has_new_commits=true" >> "$GITHUB_OUTPUT"
+          echo "同步完成（$MODE）：$BEFORE → $AFTER"
 
       - name: Complete breaking update notices
         if: steps.sync.outcome == 'success'
